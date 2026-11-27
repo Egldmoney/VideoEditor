@@ -195,6 +195,20 @@ input[type=range]{width:100%;accent-color:var(--accent)}
       <h2>Quote cards</h2>
       <p>One quote per line. Each card pops in big at the moment you say it and stays a few seconds, while the one-word captions keep running underneath. Colors rotate per card.</p>
       <textarea id="heads" style="min-height:150px" placeholder="Scrolling isn’t resting. You stand up feeling worse than you sat down."></textarea>
+      <div class="field">
+        <label>Card type</label>
+        <div class="chips" id="cardMix">
+          <button class="chip" data-m="mix">Mix all 3</button>
+          <button class="chip" data-m="top">On top</button>
+          <button class="chip" data-m="behind">Behind me</button>
+          <button class="chip" data-m="page">Full page</button>
+        </div>
+      </div>
+      <p>Mix rotates: text on top, then big text behind you, then a full color page with the words thrown over it while your voice keeps going.</p>
+      <div class="field">
+        <label for="pageLen">Full page length <output id="pageLenOut"></output></label>
+        <input type="range" id="pageLen" min="2" max="5" step="0.5">
+      </div>
       <button class="btn pri" id="ai">Write the quote cards with Claude</button>
       <div class="status" id="aiStatus"></div>
       <label class="switch">Every line as a big quote <input type="checkbox" id="allQuotes"></label>
@@ -265,7 +279,7 @@ input[type=range]{width:100%;accent-color:var(--accent)}
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 const video = $('#vid'), cv = $('#cv'), ctx = cv.getContext('2d');
 const ACCENTS = ['#FFD84D', '#FF6B57', '#5BE3B0', '#7CB8FF', '#FFFFFF'];
-let S = { script:'', wpc:4, chunks:[], showCaps:true, capStyle:'word', quoteStyle:'slab', accent:'#FFD84D', capY:0.68, quoteY:0.3, capScale:1, quoteScale:1, rhythm:true, zoomCuts:true, beat:2, cutOn:true, sens:0.35, minSil:0.45, allQuotes:false, autoTimed:false, headlines:'', asrLang:'auto', asrModel:'Xenova/whisper-base', asrScript:false };
+let S = { script:'', wpc:4, chunks:[], showCaps:true, capStyle:'word', quoteStyle:'slab', accent:'#FFD84D', capY:0.68, quoteY:0.3, capScale:1, quoteScale:1, rhythm:true, zoomCuts:true, beat:2, cutOn:true, sens:0.35, minSil:0.45, allQuotes:false, autoTimed:false, headlines:'', asrLang:'auto', asrModel:'Xenova/whisper-base', asrScript:false, cardMix:'mix', pageLen:3 };
 try { const saved = JSON.parse(localStorage.getItem('cs-state') || 'null'); if (saved) S = Object.assign(S, saved); } catch (e) {}
 if (!S.v2) { S.capStyle = 'word'; S.allQuotes = false; S.quoteY = 0.3; S.capY = 0.68; S.v2 = true; }
 let HEADS = [];
@@ -480,8 +494,9 @@ function computeHeads() {
   });
   res.forEach((r, k) => { if (r.start == null) r.start = D * (k + 0.5) / res.length - 2; r.start = clamp(r.start, 0, Math.max(0, D - 1)); });
   res.sort((a, b) => a.start - b.start);
-  res.forEach((r, k) => { const len = clamp(words(r.text).length * 0.45 + 1.5, 4, 9), next = res[k + 1] ? res[k + 1].start - 0.3 : D; r.end = Math.max(r.start + 1.5, Math.min(r.start + len, next)); r.idx = k; });
-  HEADS = res;
+  const KINDS = { mix: ['top', 'behind', 'page'], top: ['top'], behind: ['behind'], page: ['page'] }[S.cardMix] || ['top'];
+  res.forEach((r, k) => { r.kind = KINDS[k % KINDS.length]; const len = r.kind === 'page' ? S.pageLen : clamp(words(r.text).length * 0.45 + 1.5, 4, 9), next = res[k + 1] ? res[k + 1].start - 0.3 : D; r.end = Math.max(r.start + 1.5, Math.min(r.start + len, next)); r.idx = k; });
+  HEADS = res; if (res.some(r => r.kind === 'behind')) ensureSeg();
 }
 const HEAD_COLORS = [['#FFE14D', '#2B2300'], ['#FFB25E', '#3A1800'], ['#FF3B2E', '#140000'], ['#FFFFFF', '#1B1D22']];
 function headLayout(h) {
@@ -511,6 +526,105 @@ function avoid(cy, half, box) {
   return below + half <= H * 0.95 ? below : Math.max(half + H * 0.03, box.top - gap - half);
 }
 
+/* ---------- card type 2: text behind the person ---------- */
+let seg = null, segP = null, segFail = false;
+const MPV = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35';
+function ensureSeg() {
+  if (segP) return segP;
+  segP = (async () => {
+    const V = await import(MPV + '/vision_bundle.mjs');
+    const fs = await V.FilesetResolver.forVisionTasks(MPV + '/wasm');
+    const mk = delegate => V.ImageSegmenter.createFromOptions(fs, { baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite', delegate }, runningMode: 'IMAGE', outputConfidenceMasks: true, outputCategoryMask: false });
+    try { seg = await mk('GPU'); } catch (e) { seg = await mk('CPU'); }
+    return seg;
+  })().catch(() => { segFail = true; return null; });
+  return segP;
+}
+const smallC = document.createElement('canvas'), smallX = smallC.getContext('2d', { willReadFrequently: true });
+const maskC = document.createElement('canvas'), maskX = maskC.getContext('2d');
+const frameC = document.createElement('canvas'), frameX = frameC.getContext('2d');
+let maskKey = -1;
+function personMask(t) {
+  const W = cv.width, H = cv.height;
+  smallC.width = 256; smallC.height = Math.round(256 * H / W);
+  if (maskKey === t && maskC.width === smallC.width) return true;
+  smallX.drawImage(cv, 0, 0, smallC.width, smallC.height);
+  let r; try { r = seg.segment(smallC); } catch (e) { return false; }
+  const ms = r.confidenceMasks || []; const m = ms[ms.length - 1];
+  if (!m) { r.close && r.close(); return false; }
+  const f = m.getAsFloat32Array(), mw = m.width, mh = m.height;
+  maskC.width = mw; maskC.height = mh;
+  const img = maskX.createImageData(mw, mh);
+  for (let i = 0; i < f.length; i++) { img.data[i * 4 + 3] = clamp((f[i] - 0.25) / 0.45, 0, 1) * 255; }
+  maskX.putImageData(img, 0, 0); r.close && r.close(); maskKey = t; return true;
+}
+const BEHIND_COLORS = ['#FFFFFF', '#FFD84D', '#FF6B57', '#5BE3B0'];
+function behindLayout(h) {
+  const W = cv.width, H = cv.height, size = W * 0.17 * S.quoteScale;
+  ctx.font = `${size}px Anton, Impact, "Arial Black", sans-serif`; ctx.textBaseline = 'middle';
+  const lines = layout(words(h.text.toUpperCase()), W * 0.92, size * 0.2), lh = size * 0.98;
+  const y0 = clamp(S.quoteY * H - lines.length * lh / 2, H * 0.03, H * 0.97 - lines.length * lh);
+  return { W, H, size, lines, lh, y0, top: y0, bottom: y0 + lines.length * lh };
+}
+function drawBehind(h, t) {
+  const L = behindLayout(h), col = BEHIND_COLORS[h.idx % BEHIND_COLORS.length], out = clamp((h.end - t) / 0.25, 0, 1);
+  const ok = personMask(t);
+  if (ok) { frameC.width = cv.width; frameC.height = cv.height; frameX.drawImage(cv, 0, 0); }
+  ctx.textAlign = 'center';
+  L.lines.forEach((ln, li) => {
+    const a = easeOut(clamp((t - h.start - li * 0.09) / 0.35, 0, 1)); if (a <= 0) return;
+    const txt = ln.words.map(w => w.w).join(' '), y = L.y0 + L.lh * (li + 0.5) + (1 - a) * L.size * 0.6;
+    ctx.save(); ctx.globalAlpha = a * out; ctx.shadowColor = 'rgba(0,0,0,.35)'; ctx.shadowBlur = L.size * 0.2;
+    ctx.fillStyle = col; ctx.fillText(txt, L.W / 2, y); ctx.restore();
+  });
+  ctx.textAlign = 'start';
+  if (ok) {
+    frameX.globalCompositeOperation = 'destination-in'; frameX.imageSmoothingEnabled = true;
+    frameX.drawImage(maskC, 0, 0, cv.width, cv.height); frameX.globalCompositeOperation = 'source-over';
+    ctx.drawImage(frameC, 0, 0);
+  }
+  return L;
+}
+
+/* ---------- card type 3: full color page ---------- */
+const PAGES = [['#FF5A3C', '#FFB347', '#FFFFFF', '#2B0A00'], ['#2E4BD6', '#8FA8FF', '#FFFFFF', '#FFD84D'], ['#14161B', '#3A3F4B', '#FFFFFF', '#FFD84D'], ['#1E9E74', '#7CF0C4', '#0E2A20', '#FFFFFF'], ['#FFD84D', '#FF8A3D', '#1B1D22', '#FFFFFF']];
+function seeded(n) { let s = (n * 9301 + 49297) % 233280; return () => (s = (s * 9301 + 49297) % 233280) / 233280; }
+function pageLayout(h) {
+  const W = cv.width, H = cv.height, key = h.text + W + S.quoteScale;
+  if (h._pl && h._pl.key === key) return h._pl;
+  const rnd = seeded(h.idx + 7), ws = words(h.text.toUpperCase()), kw = keyWord(words(h.text)), base = W * 0.1 * S.quoteScale;
+  const PAT = [1.5, 0.8, 1.15, 0.7, 1.3, 0.9];
+  const items = ws.map((w, i) => ({ w, i, s: i === kw ? base * 2.1 : base * PAT[i % PAT.length], rot: (rnd() - 0.5) * 0.14, hi: i === kw }));
+  const pack = sc => { const rows = []; let row = null; items.forEach(it => { const s = it.s * sc; ctx.font = `${s}px Anton, Impact, sans-serif`; const wd = ctx.measureText(it.w).width; if (!row || row.w + s * 0.25 + wd > W * 0.86 || it.hi || (row.items.length && row.items[0].hi)) { row = { items: [], w: 0, h: 0 }; rows.push(row); } const x = row.items.length ? row.w + s * 0.25 : 0; row.items.push(Object.assign({}, it, { x, s, wd })); row.w = x + wd; row.h = Math.max(row.h, s * 1.05); }); return rows; };
+  let sc = 1, rows = pack(sc);
+  while (rows.reduce((a, r) => a + r.h, 0) > H * 0.78 && sc > 0.3) { sc *= 0.9; rows = pack(sc); }
+  const total = rows.reduce((a, r) => a + r.h, 0), gap = Math.max(0, (H * 0.8 - total) / Math.max(1, rows.length - 1));
+  let y = (H - (total + gap * (rows.length - 1))) / 2;
+  rows.forEach((r, k) => { const al = rows.length === 1 ? 1 : k % 3; r.x0 = al === 0 ? W * 0.07 : al === 2 ? W * 0.93 - r.w : (W - r.w) / 2; r.y = y + r.h / 2; y += r.h + gap; });
+  h._pl = { key, rows, n: ws.length }; return h._pl;
+}
+function drawPage(h, t) {
+  const W = cv.width, H = cv.height, [c1, c2, ink, hiC] = PAGES[h.idx % PAGES.length];
+  const inA = easeOut(clamp((t - h.start) / 0.28, 0, 1)), outA = easeOut(clamp((h.end - t) / 0.28, 0, 1));
+  const off = (1 - inA) * H - (1 - outA) * H;
+  ctx.save(); ctx.translate(0, off);
+  const drift = (t - h.start) * 0.08, g = ctx.createLinearGradient(W * drift, 0, W * (1 - drift * 0.5), H);
+  g.addColorStop(0, c1); g.addColorStop(1, c2); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  const rg = ctx.createRadialGradient(W * 0.3, H * 0.25, 0, W * 0.3, H * 0.25, H * 0.7); rg.addColorStop(0, 'rgba(255,255,255,.22)'); rg.addColorStop(1, 'rgba(255,255,255,0)'); ctx.fillStyle = rg; ctx.fillRect(0, 0, W, H);
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.75); vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,.28)'); ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  const P = pageLayout(h), step = Math.min(0.18, (S.pageLen * 0.55) / Math.max(1, P.n));
+  ctx.textBaseline = 'middle';
+  P.rows.forEach(r => r.items.forEach(it => {
+    const a = easeOut(clamp((t - h.start - 0.2 - it.i * step) / 0.18, 0, 1)); if (a <= 0) return;
+    const cx = r.x0 + it.x + it.wd / 2, sc = 0.6 + 0.4 * a + 0.12 * Math.sin(a * Math.PI);
+    ctx.save(); ctx.globalAlpha = a; ctx.translate(cx, r.y); ctx.rotate(it.rot); ctx.scale(sc, sc);
+    ctx.font = `${it.s}px Anton, Impact, sans-serif`; ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(0,0,0,.25)'; ctx.fillText(it.w, it.s * 0.05, it.s * 0.07);
+    ctx.fillStyle = it.hi ? hiC : ink; ctx.fillText(it.w, 0, 0); ctx.restore();
+  }));
+  ctx.restore();
+}
+
 let lastLayer = 'cap';
 const ZOOMS = [1, 1.15, 1.06, 1.22];
 function render(t) {
@@ -522,13 +636,18 @@ function render(t) {
     ctx.drawImage(video, (vw - sw) * (b % 2 ? 0.44 : 0.56), (vh - sh) * 0.38, sw, sh, 0, 0, cv.width, cv.height);
   } else ctx.drawImage(video, 0, 0, cv.width, cv.height);
   const i = activeIndex(t); lastLayer = 'cap';
-  const hd = HEADS.find(h => t >= h.start && t < h.end), box = hd ? headLayout(hd) : null;
+  const hd = HEADS.find(h => t >= h.start && t < h.end);
+  let kind = hd ? hd.kind : null;
+  if (kind === 'behind' && !seg) { ensureSeg(); kind = 'top'; }
+  if (kind === 'page') { lastLayer = 'quote'; drawPage(hd, t); return; }
+  const box = kind === 'behind' ? drawBehind(hd, t) : hd ? headLayout(hd) : null;
   if (i >= 0) {
     if (!hd && S.chunks[i].q) { const g = groups().find(g => i >= g.a && i <= g.b); lastLayer = 'quote'; drawQuote(g, t); }
     else if (!hd && S.allQuotes) { lastLayer = 'quote'; drawQuote({ a: i, b: i }, t, true); }
     else if (S.showCaps || hd) drawCaption(S.chunks[i], t, i, box);
   }
-  if (hd) { lastLayer = 'quote'; drawHead(hd, t); }
+  if (kind === 'top') drawHead(hd, t);
+  if (hd) lastLayer = 'quote';
 }
 
 /* ---------- UI: timeline, rows, quotes ---------- */
@@ -705,6 +824,8 @@ function syncSliders() {
   $('#cScale').value = S.capScale; $('#cScaleOut').textContent = pct(S.capScale);
   $('#qScale').value = S.quoteScale; $('#qScaleOut').textContent = pct(S.quoteScale);
   $('#showCaps').checked = S.showCaps;
+  $$('#cardMix .chip').forEach(c => c.setAttribute('aria-pressed', c.dataset.m === S.cardMix));
+  $('#pageLen').value = S.pageLen; $('#pageLenOut').textContent = S.pageLen.toFixed(1) + ' s';
   $('#cutOn').checked = S.cutOn; $('#allQuotes').checked = S.allQuotes;
   $('#sens').value = S.sens; $('#sensOut').textContent = S.sens < 0.25 ? 'cuts less' : S.sens > 0.45 ? 'cuts more' : 'balanced';
   $('#minSil').value = S.minSil; $('#minSilOut').textContent = S.minSil.toFixed(2) + ' s';
@@ -717,6 +838,8 @@ function syncSliders() {
 ACCENTS.forEach(col => { const b = document.createElement('button'); b.className = 'sw'; b.style.background = col; b.dataset.col = col; b.setAttribute('aria-label', 'Highlight ' + col); b.onclick = () => { S.accent = col; save(); syncSliders(); }; $('#swatches').appendChild(b); });
 [['#cY', 'capY'], ['#qY', 'quoteY'], ['#cScale', 'capScale'], ['#qScale', 'quoteScale']].forEach(([id, k]) => $(id).addEventListener('input', e => { S[k] = +e.target.value; save(); syncSliders(); }));
 $('#showCaps').addEventListener('change', e => { S.showCaps = e.target.checked; save(); });
+$$('#cardMix .chip').forEach(c => c.onclick = () => { S.cardMix = c.dataset.m; save(); syncSliders(); changed(); });
+$('#pageLen').addEventListener('input', e => { S.pageLen = +e.target.value; save(); syncSliders(); changed(); });
 $('#cutOn').addEventListener('change', e => { S.cutOn = e.target.checked; save(); updateCuts(); });
 $('#allQuotes').addEventListener('change', e => { S.allQuotes = e.target.checked; save(); });
 ['sens', 'minSil'].forEach(k => $('#' + k).addEventListener('input', e => { S[k] = +e.target.value; save(); syncSliders(); updateCuts(); }));
@@ -819,6 +942,7 @@ async function exportWC() {
   let encErr = null;
   const venc = new VideoEncoder({ output: (ch, meta) => muxer.addVideoChunk(ch, meta), error: e => encErr = e });
   venc.configure(vcfg);
+  if (HEADS.some(x => x.kind === 'behind')) { st.textContent = 'Loading the person cut-out…'; await ensureSeg(); }
   const segs = (S.cutOn && keeps.length) ? keeps : [[0, dur()]];
   const total = segs.reduce((a, s) => a + s[1] - s[0], 0), nFrames = Math.max(1, Math.round(total * fps));
   let f = 0;
